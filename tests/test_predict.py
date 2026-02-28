@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from sahi.models.ultralytics import UltralyticsDetectionModel
-from sahi.predict import get_prediction, get_sliced_prediction, predict
+from sahi.predict import get_batch_prediction, get_prediction, get_sliced_prediction, predict
 from sahi.utils.cv import read_image
 from sahi.utils.file import download_from_url
 
@@ -341,6 +341,104 @@ def test_get_sliced_prediction_yolo11():
         if object_prediction.category.name == "car":
             num_car += 1
     assert num_car > 0
+
+
+def test_get_batch_prediction_yolo11():
+    """Test that get_batch_prediction returns predictions for each image in the batch."""
+    # init model
+    download_yolo11n_model()
+
+    yolo11_detection_model = UltralyticsDetectionModel(
+        model_path=UltralyticsConstants.YOLO11N_MODEL_PATH,
+        confidence_threshold=CONFIDENCE_THRESHOLD,
+        device=MODEL_DEVICE,
+        category_remapping=None,
+        load_at_init=False,
+        image_size=IMAGE_SIZE,
+    )
+    yolo11_detection_model.load_model()
+
+    image_path = "tests/data/small-vehicles1.jpeg"
+    image = read_image(image_path)
+
+    # Test batch prediction with 2 identical images
+    results = get_batch_prediction(
+        image_list=[image, image],
+        detection_model=yolo11_detection_model,
+    )
+
+    assert len(results) == 2
+    for result in results:
+        assert len(result.object_prediction_list) > 0
+        result_counts = Counter([p.category.name for p in result.object_prediction_list])
+        assert result_counts["car"] > 0
+
+
+def test_get_sliced_prediction_batch_yolo11():
+    """Test that get_sliced_prediction with batch_size > 1 successfully detects cars, same as batch_size=1."""
+    # init model
+    download_yolo11n_model()
+
+    yolo11_detection_model = UltralyticsDetectionModel(
+        model_path=UltralyticsConstants.YOLO11N_MODEL_PATH,
+        confidence_threshold=CONFIDENCE_THRESHOLD,
+        device=MODEL_DEVICE,
+        category_remapping=None,
+        load_at_init=False,
+        image_size=IMAGE_SIZE,
+    )
+    yolo11_detection_model.load_model()
+
+    image_path = "tests/data/small-vehicles1.jpeg"
+
+    slice_height = 512
+    slice_width = 512
+    overlap_height_ratio = 0.1
+    overlap_width_ratio = 0.2
+    postprocess_type = "GREEDYNMM"
+    match_metric = "IOS"
+    match_threshold = 0.5
+    class_agnostic = True
+
+    # get sliced prediction with batch_size=1 (original behaviour)
+    result_single = get_sliced_prediction(
+        image=image_path,
+        detection_model=yolo11_detection_model,
+        slice_height=slice_height,
+        slice_width=slice_width,
+        overlap_height_ratio=overlap_height_ratio,
+        overlap_width_ratio=overlap_width_ratio,
+        perform_standard_pred=False,
+        postprocess_type=postprocess_type,
+        postprocess_match_threshold=match_threshold,
+        postprocess_match_metric=match_metric,
+        postprocess_class_agnostic=class_agnostic,
+        batch_size=1,
+    )
+
+    # get sliced prediction with batch_size=4
+    result_batch = get_sliced_prediction(
+        image=image_path,
+        detection_model=yolo11_detection_model,
+        slice_height=slice_height,
+        slice_width=slice_width,
+        overlap_height_ratio=overlap_height_ratio,
+        overlap_width_ratio=overlap_width_ratio,
+        perform_standard_pred=False,
+        postprocess_type=postprocess_type,
+        postprocess_match_threshold=match_threshold,
+        postprocess_match_metric=match_metric,
+        postprocess_class_agnostic=class_agnostic,
+        batch_size=4,
+    )
+
+    # both should detect cars
+    assert len(result_single.object_prediction_list) > 0
+    assert len(result_batch.object_prediction_list) > 0
+    single_cars = sum(1 for p in result_single.object_prediction_list if p.category.name == "car")
+    batch_cars = sum(1 for p in result_batch.object_prediction_list if p.category.name == "car")
+    assert single_cars > 0
+    assert batch_cars > 0
 
 
 @pytest.mark.skipif(sys.version_info[:2] != (3, 11), reason="MMDet tests only run on Python 3.11")

@@ -62,12 +62,13 @@ class UltralyticsDetectionModel(DetectionModel):
             category_mapping = {str(ind): category_name for ind, category_name in enumerate(self.category_names)}
             self.category_mapping = category_mapping
 
-    def perform_inference(self, image: np.ndarray):
+    def perform_inference(self, image: np.ndarray | list):
         """Prediction is performed using self.model and the prediction result is set to self._original_predictions.
 
         Args:
-            image: np.ndarray
-                A numpy array that contains the image to be predicted. 3 channel image should be in RGB order.
+            image: np.ndarray or list of np.ndarray
+                A numpy array or list of numpy arrays containing the image(s) to be predicted.
+                3 channel image(s) should be in RGB order.
         """
 
         # Confirm model is loaded
@@ -82,7 +83,15 @@ class UltralyticsDetectionModel(DetectionModel):
         if self.image_size is not None:
             kwargs = {"imgsz": self.image_size, **kwargs}
 
-        prediction_result = self.model(image[:, :, ::-1], **kwargs)  # YOLO expects numpy arrays to have BGR
+        if isinstance(image, list):
+            # Batch mode: convert each image from RGB to BGR
+            images = [np.ascontiguousarray(img[:, :, ::-1]) for img in image]
+            self._original_shape = [img.shape for img in image]
+        else:
+            images = image[:, :, ::-1]  # YOLO expects numpy arrays to have BGR
+            self._original_shape = image.shape
+
+        prediction_result = self.model(images, **kwargs)
 
         # Handle different result types for PyTorch vs ONNX models
         # ONNX models might return results in a different format
@@ -133,7 +142,6 @@ class UltralyticsDetectionModel(DetectionModel):
             prediction_result = [result.boxes.data for result in prediction_result]
 
         self._original_predictions = prediction_result
-        self._original_shape = image.shape
 
     @property
     def category_names(self):
@@ -213,6 +221,12 @@ class UltralyticsDetectionModel(DetectionModel):
             full_shape = None if full_shape_list is None else full_shape_list[image_ind]
             object_prediction_list = []
 
+            # Determine the original shape for this image (batch vs single)
+            if isinstance(self._original_shape, list):
+                original_shape = self._original_shape[image_ind]
+            else:
+                original_shape = self._original_shape
+
             # Extract boxes and optional masks/obb
             if self.has_mask or self.is_obb:
                 boxes = image_predictions[0].cpu().detach().numpy()
@@ -249,7 +263,7 @@ class UltralyticsDetectionModel(DetectionModel):
                         bool_mask = masks_or_points[pred_ind]
                         # Resize mask to original image size
                         bool_mask = cv2.resize(
-                            bool_mask.astype(np.uint8), (self._original_shape[1], self._original_shape[0])
+                            bool_mask.astype(np.uint8), (original_shape[1], original_shape[0])
                         )
                         segmentation = get_coco_segmentation_from_bool_mask(bool_mask)
                     else:  # is_obb
@@ -267,7 +281,7 @@ class UltralyticsDetectionModel(DetectionModel):
                     segmentation=segmentation,
                     category_name=category_name,
                     shift_amount=shift_amount,
-                    full_shape=self._original_shape[:2] if full_shape is None else full_shape,  # (height, width)
+                    full_shape=original_shape[:2] if full_shape is None else full_shape,  # (height, width)
                 )
                 object_prediction_list.append(object_prediction)
 
