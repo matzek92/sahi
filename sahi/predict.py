@@ -135,6 +135,90 @@ def get_prediction(
     )
 
 
+def get_batch_prediction(
+    image_list: list,
+    detection_model,
+    shift_amount_list: list | None = None,
+    full_shape: list | None = None,
+    verbose: int = 0,
+    exclude_classes_by_name: list[str] | None = None,
+    exclude_classes_by_id: list[int] | None = None,
+) -> list[PredictionResult]:
+    """Function for performing prediction on a batch of images using given detection_model.
+
+    Args:
+        image_list: list of np.ndarray
+            List of images (numpy arrays in RGB order) to predict on.
+        detection_model: model.DetectionModel
+        shift_amount_list: list of list
+            To shift the box and mask predictions from sliced image to full sized image,
+            should be in the form of [[shift_x, shift_y], ...]. Defaults to [[0, 0]] for each image.
+        full_shape: list
+            Size of the full image, should be in the form of [height, width].
+            Applied to all images in the batch.
+        verbose: int
+            0: no print (default)
+            1: print prediction duration
+        exclude_classes_by_name: Optional[List[str]]
+            None: if no classes are excluded
+            List[str]: set of classes to exclude using its/their class label name/s
+        exclude_classes_by_id: Optional[List[int]]
+            None: if no classes are excluded
+            List[int]: set of classes to exclude using one or more IDs
+
+    Returns:
+        list of PredictionResult, one per image in image_list
+    """
+    durations_in_seconds = dict()
+
+    if shift_amount_list is None:
+        shift_amount_list = [[0, 0]] * len(image_list)
+
+    # Read all images as PIL
+    image_pil_list = [read_image_as_pil(image) for image in image_list]
+    image_np_list = [np.array(img) for img in image_pil_list]
+
+    if full_shape is None:
+        full_shape_list = [[img.height, img.width] for img in image_pil_list]
+    else:
+        full_shape_list = [full_shape] * len(image_list)
+
+    # perform batch inference
+    time_start = time.perf_counter()
+    detection_model.perform_inference(image_np_list)
+    time_end = time.perf_counter() - time_start
+    durations_in_seconds["prediction"] = time_end
+
+    # convert predictions
+    time_start = time.perf_counter()
+    detection_model.convert_original_predictions(
+        shift_amount=shift_amount_list,
+        full_shape=full_shape_list,
+    )
+    time_end = time.perf_counter() - time_start
+    durations_in_seconds["postprocess"] = time_end
+
+    if verbose == 1:
+        print(
+            "Prediction performed in",
+            durations_in_seconds["prediction"],
+            "seconds.",
+        )
+
+    results = []
+    for image, object_prediction_list in zip(image_list, detection_model.object_prediction_list_per_image):
+        object_prediction_list = filter_predictions(object_prediction_list, exclude_classes_by_name, exclude_classes_by_id)
+        results.append(
+            PredictionResult(
+                image=image,
+                object_prediction_list=object_prediction_list,
+                durations_in_seconds=durations_in_seconds,
+            )
+        )
+
+    return results
+
+
 def get_sliced_prediction(
     image,
     detection_model=None,
@@ -156,6 +240,7 @@ def get_sliced_prediction(
     exclude_classes_by_id: list[int] | None = None,
     progress_bar: bool = False,
     progress_callback=None,
+    batch_size: int = 1,
 ) -> PredictionResult:
     """Function for slice image + get predicion for each slice + combine predictions in full image.
 
@@ -215,6 +300,9 @@ def get_sliced_prediction(
         progress_callback: callable
             A callback function that will be called after each slice is processed.
             The function should accept two arguments: (current_slice, total_slices)
+        batch_size: int
+            Number of slices to process in a single batch inference call. Default: 1.
+            Increasing this can improve throughput on GPU at the cost of higher memory usage.
     Returns:
         A Dict with fields:
             object_prediction_list: a list of sahi.prediction.ObjectPrediction
@@ -224,8 +312,6 @@ def get_sliced_prediction(
     # for profiling
     durations_in_seconds = dict()
 
-    # currently only 1 batch supported
-    num_batch = 1
     # create slices from full image
     time_start = time.perf_counter()
     slice_image_result = slice_image(
@@ -263,41 +349,55 @@ def get_sliced_prediction(
 
     postprocess_time = 0
     time_start = time.perf_counter()
-    # create prediction input
-    num_group = int(num_slices / num_batch)
+    # compute number of batches
+    num_batches = (num_slices + batch_size - 1) // batch_size
     if verbose == 1 or verbose == 2:
         tqdm.write(f"Performing prediction on {num_slices} slices.")
 
     if progress_bar:
-        slice_iterator = tqdm(range(num_group), desc="Processing slices", total=num_group)
+        slice_iterator = tqdm(range(num_batches), desc="Processing slices", total=num_batches)
     else:
-        slice_iterator = range(num_group)
+        slice_iterator = range(num_batches)
 
     object_prediction_list = []
+    full_shape = [
+        slice_image_result.original_image_height,
+        slice_image_result.original_image_width,
+    ]
     # perform sliced prediction
-    for group_ind in slice_iterator:
-        # prepare batch (currently supports only 1 batch)
-        image_list = []
-        shift_amount_list = []
-        for image_ind in range(num_batch):
-            image_list.append(slice_image_result.images[group_ind * num_batch + image_ind])
-            shift_amount_list.append(slice_image_result.starting_pixels[group_ind * num_batch + image_ind])
-        # perform batch prediction
-        prediction_result = get_prediction(
-            image=image_list[0],
-            detection_model=detection_model,
-            shift_amount=shift_amount_list[0],
-            full_shape=[
-                slice_image_result.original_image_height,
-                slice_image_result.original_image_width,
-            ],
-            exclude_classes_by_name=exclude_classes_by_name,
-            exclude_classes_by_id=exclude_classes_by_id,
-        )
-        # convert sliced predictions to full predictions
-        for object_prediction in prediction_result.object_prediction_list:
-            if object_prediction:  # if not empty
-                object_prediction_list.append(object_prediction.get_shifted_object_prediction())
+    for batch_ind in slice_iterator:
+        batch_start = batch_ind * batch_size
+        batch_end = min(batch_start + batch_size, num_slices)
+        batch_images = slice_image_result.images[batch_start:batch_end]
+        batch_shifts = slice_image_result.starting_pixels[batch_start:batch_end]
+
+        if batch_size == 1:
+            # single-image path (original behaviour)
+            prediction_result = get_prediction(
+                image=batch_images[0],
+                detection_model=detection_model,
+                shift_amount=batch_shifts[0],
+                full_shape=full_shape,
+                exclude_classes_by_name=exclude_classes_by_name,
+                exclude_classes_by_id=exclude_classes_by_id,
+            )
+            batch_prediction_results = [prediction_result]
+        else:
+            # batch inference path
+            batch_prediction_results = get_batch_prediction(
+                image_list=batch_images,
+                detection_model=detection_model,
+                shift_amount_list=batch_shifts,
+                full_shape=full_shape,
+                exclude_classes_by_name=exclude_classes_by_name,
+                exclude_classes_by_id=exclude_classes_by_id,
+            )
+
+        # collect shifted predictions from all results in this batch
+        for prediction_result in batch_prediction_results:
+            for object_prediction in prediction_result.object_prediction_list:
+                if object_prediction:  # if not empty
+                    object_prediction_list.append(object_prediction.get_shifted_object_prediction())
 
         # merge matching predictions during sliced prediction
         if merge_buffer_length is not None and len(object_prediction_list) > merge_buffer_length:
@@ -307,7 +407,7 @@ def get_sliced_prediction(
 
         # Call progress callback if provided
         if progress_callback is not None:
-            progress_callback(group_ind + 1, num_group)
+            progress_callback(batch_ind + 1, num_batches)
 
     # perform standard prediction
     if num_slices > 1 and perform_standard_pred:
